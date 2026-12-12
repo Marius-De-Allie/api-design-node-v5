@@ -1,7 +1,7 @@
 import type { Response } from 'express';
 import type { AuthenticatedRequest, AuthenticatedRequestWithUser } from '../middleware/auth.ts';
 import { db } from '../db/connection.ts';
-import { type Tag, habits, entries, habitTags, tags } from '../db/schema.ts';
+import { type Tag, habits, entries, habitTags, tags, type HabitTag } from '../db/schema.ts';
 import { eq, and, desc, inArray } from 'drizzle-orm';
 
 export async function createHabit(req: AuthenticatedRequest, res: Response) {
@@ -77,4 +77,89 @@ export async function getUserHabits(req: AuthenticatedRequest, res: Response) {
         res.status(500).json({ error:'Failed to fetch habits' });
     }
 
+}
+
+export async function getUserHabit(req: AuthenticatedRequest, res: Response) {
+    try {
+        const { id }= req.params;
+        const userHabitWithTags = await db.query.habits.findFirst({
+            // TODO: Remove non null assertion and improves types to reflect that the request is guaranteed to have the user object at this point.
+            where: and(eq(habits.userId, req.user!.id), eq(habits.id, id)),
+            with: {
+                habitTags: {
+                    with: {
+                        tag: true,
+                    }
+                }
+            },
+        });
+
+        if (!userHabitWithTags) {
+            return res.status(401).json({ error: 'No habit found' });
+        }
+
+        // Transform the data for response.
+          const habitWithTags = {
+            ...userHabitWithTags,
+            tags: userHabitWithTags.habitTags.map((habitTag) =>  habitTag.tag),
+            habitTags: undefined,
+          }
+
+        res.json({
+            habit: habitWithTags,
+        });
+
+    } catch(err) {
+        console.error('Get habit error', err);
+        res.status(500).json({ error:'Failed to fetch habit' });
+    }
+}
+
+export async function updateHabit(req: AuthenticatedRequest, res: Response) {
+    try {
+        const { id }= req.params;
+        const { tagIds, ...updates } = req.body;
+        
+        const result = await db.transaction(async function(tx) {
+            // TODO: Refine since user is guaranteed to be here because of the validateToken middleware.
+            if (!req.user) return;
+            const [updatedHabit] = await tx.update(habits).set({
+                ...updates,
+                updatedAt: new Date(),
+            }).where(and(
+                eq(habits.id, id), 
+                eq(habits.userId, req.user.id),
+            ))
+            .returning();
+
+            if (!updatedHabit) {
+                return res.status(401).end();
+            }
+
+            if (tagIds) {
+                await tx.delete(habitTags).where(eq(habitTags.habitId, id));
+
+                if (tagIds.length > 0) {
+                    const habitTagValues = tagIds.map(function (tagId: Tag['id']) {
+                        return {
+                            habitId: id,
+                            tagId,
+                        };
+                    });
+
+                    await tx.insert(habitTags).values(habitTagValues);
+                }
+            }
+
+            return updatedHabit;
+        });
+
+        res.json({
+            message: 'Habit was updated',
+            habit: result,
+        });
+    } catch(err) {
+        console.error('Update habit error', err);
+        res.status(500).json({ error: 'Failed to update habit' });
+    }
 }
